@@ -1,0 +1,6 @@
+.env
+keys/
+state/
+actions/
+__pycache__/
+*.bak*

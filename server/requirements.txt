@@ -1,0 +1,4 @@
+mcp>=1.30,<2
+docker>=7.1
+pyjwt[crypto]>=2.8
+uvicorn>=0.30

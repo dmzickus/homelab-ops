@@ -1,0 +1,42 @@
+name: ops
+services:
+  socket-proxy:
+    image: lscr.io/linuxserver/socket-proxy:latest
+    container_name: ops-socket-proxy
+    environment:
+      CONTAINERS: 1
+      INFO: 1
+      IMAGES: 1
+      ALLOW_RESTARTS: 1
+      POST: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    read_only: true
+    tmpfs: [/run]
+    networks: [internal]
+    restart: unless-stopped
+
+  ops-mcp:
+    build: ./server
+    container_name: ops-mcp
+    env_file: .env
+    environment:
+      DOCKER_HOST: tcp://socket-proxy:2375
+    volumes:
+      - ./state:/state:ro
+      - ./actions:/actions
+      - /home/spottyconnection/logs:/hostlogs:ro
+      - /home/spottyconnection/.arr.env:/secrets/arr.env:ro
+      - ./POLICY.md:/policy/POLICY.md:ro
+      - /:/host:ro
+    user: "1000:1000"
+    depends_on: [socket-proxy]
+    networks: [internal, media_default]
+    restart: unless-stopped
+    mem_limit: 256m
+
+networks:
+  internal:
+    internal: true
+  media_default:
+    external: true
