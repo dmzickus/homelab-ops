@@ -3,5 +3,5 @@ Description=Report machine health to Uptime Kuma
 After=network-online.target docker.service
 [Service]
 Type=oneshot
-TimeoutStartSec=120
+TimeoutStartSec=360
 ExecStart=/usr/local/sbin/kuma-push

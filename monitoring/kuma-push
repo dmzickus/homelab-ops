@@ -2,6 +2,7 @@
 """Check the inside of each machine and report it to Uptime Kuma push monitors."""
 import json
 import subprocess
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -23,13 +24,22 @@ def check(name):
         "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", dest, CHECK]
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
-        msg = r.stdout.strip() if r.returncode == 0 else "can't log in"
+        return r.stdout.strip() if r.returncode == 0 else "can't log in"
     except subprocess.TimeoutExpired:
-        msg = "check timed out"
+        return "check timed out"
+
+
+def report(name):
+    msg = check(name)
+    if msg != "OK":  # look again before alerting, so a quick restart is not an alarm
+        time.sleep(120)
+        msg = check(name)
     query = urllib.parse.urlencode({"status": "up" if msg == "OK" else "down", "msg": msg[:200]})
-    urllib.request.urlopen(f"{KUMA}/api/push/{TOKENS[name]}?{query}", timeout=10).read()
+    for _ in range(1 if msg == "OK" else 2):  # with "retries: 1" Kuma alerts on the second report, with the real reason
+        urllib.request.urlopen(f"{KUMA}/api/push/{TOKENS[name]}?{query}", timeout=10).read()
+        time.sleep(1)
     print(name, msg)
 
 
 with ThreadPoolExecutor() as pool:
-    list(pool.map(check, TOKENS))
+    list(pool.map(report, TOKENS))
