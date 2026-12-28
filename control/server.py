@@ -14,6 +14,7 @@ AUD = cfg["access_aud"]                              # the Access app's audience
 EMAIL = cfg["allowed_email"].lower()                 # the one person who may use this
 MACHINES = CONFIG / "machines.json"                  # {"name": "root@address"}
 KEY = cfg.get("ssh_key", "/root/.ssh/control_ed25519")
+TOOL_ONLY = CONFIG / "tool-only.json"               # optional {"name": ["ssh://root@host:port", "key file"]}: no other script reads it
 GUARD = str(Path(__file__).with_name("guard.py"))
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,100}$")
 certs = jwt.PyJWKClient(f"{TEAM}/cdn-cgi/access/certs", cache_keys=True, lifespan=3600)
@@ -57,7 +58,8 @@ def sh(*cmd, timeout=60):
         return f"{cmd[0]}: not installed"
 
 def targets():
-    return json.loads(MACHINES.read_text()) if MACHINES.exists() else {}
+    known = {n: [d, KEY] for n, d in json.loads(MACHINES.read_text()).items()} if MACHINES.exists() else {}
+    return known | (json.loads(TOOL_ONLY.read_text()) if TOOL_ONLY.exists() else {})
 
 def remote(machine, command):
     """The argv that runs a bash command on one machine."""
@@ -66,8 +68,9 @@ def remote(machine, command):
     known = targets()
     if machine not in known:
         raise ValueError(f"unknown machine; choose control or one of {sorted(known)}")
-    return ["/usr/bin/ssh", "-n", "-i", KEY, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-            "-o", "StrictHostKeyChecking=accept-new", known[machine], "bash -c " + shlex.quote(command)]
+    dest, key = known[machine]
+    return ["/usr/bin/ssh", "-n", "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+            "-o", "StrictHostKeyChecking=accept-new", dest, "bash -c " + shlex.quote(command)]
 
 def guard(command):
     r = subprocess.run(["/usr/bin/python3", GUARD], text=True, capture_output=True, timeout=10,

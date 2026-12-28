@@ -60,6 +60,8 @@ You need a Linux machine for control, a domain on Cloudflare, and SSH access to 
    # put the tunnel token in /etc/cloudflared/token (chmod 600)
    systemctl daemon-reload && systemctl enable --now control cloudflared
    ```
+
+   A machine that only the connector should reach (not the summary or status scripts) goes in `/etc/control/tool-only.json` with its own key: `{"name": ["ssh://root@host:port", "/root/.ssh/other_key"]}`. Home Assistant works this way through its Terminal & SSH app.
 3. On each other machine, add the public key to root's `authorized_keys`, limited to the control machine:
 
    ```
