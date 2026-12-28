@@ -1,6 +1,11 @@
+__pycache__/
+.pytest_cache/
 .env
 keys/
 state/
 actions/
-__pycache__/
 *.bak*
+/config.json
+/machines.json
+/kuma-push.json
+venv/

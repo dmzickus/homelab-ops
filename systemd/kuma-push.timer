@@ -1,0 +1,7 @@
+[Unit]
+Description=Report machine health to Uptime Kuma every 15min
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+[Install]
+WantedBy=timers.target

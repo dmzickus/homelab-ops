@@ -1,0 +1,11 @@
+[Unit]
+Description=Control connector
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/opt/control/venv/bin/python /opt/control/server.py
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

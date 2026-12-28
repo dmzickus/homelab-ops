@@ -457,7 +457,7 @@ def a_omv_create_share(p):
 
 
 # ---------------------------------------------------------------- couchbox (untrusted host; forced-command SSH, fixed verbs)
-COUCH_HOST, COUCH_KEY = "100.116.213.7", "/opt/ops/keys/couchbox"
+COUCH_HOST, COUCH_KEY = os.environ.get("COUCH_HOST", "100.64.0.11"), "/opt/ops/keys/couchbox"
 COUCH_READ = {"status", "log", "pending"}
 COUCH_DO = {"install_now", "approve", "skip", "restart_frontend", "remount"}
 COUCH_ARG_RX = re.compile(r"^[A-Za-z0-9 !:'&.,()_-]{1,80}$")

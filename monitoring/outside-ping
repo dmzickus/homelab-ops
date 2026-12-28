@@ -1,0 +1,9 @@
+#!/bin/bash
+# Tells an outside service (healthchecks.io) that this machine and Uptime Kuma are alive.
+# If this goes quiet, that service raises the alarm.
+U=$(cat /etc/control/healthchecks-url 2>/dev/null) || { echo "no link set"; exit 0; }
+if curl -fsS -m 10 -o /dev/null http://127.0.0.1:3001/dashboard && [ "$(docker inspect -f '{{.State.Health.Status}}' uptime-kuma)" = healthy ]; then
+  curl -fsS -m 15 --retry 3 -o /dev/null "$U" && echo "pinged"
+else
+  curl -fsS -m 15 --retry 3 -o /dev/null --data-raw "Uptime Kuma is not healthy" "$U/fail"; echo "kuma not healthy, reported"
+fi

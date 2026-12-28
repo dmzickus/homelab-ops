@@ -1,0 +1,13 @@
+[Unit]
+Description=Cloudflare tunnel for the control connector
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+[Service]
+DynamicUser=yes
+LoadCredential=token:/etc/cloudflared/token
+ExecStart=/usr/bin/env cloudflared --no-autoupdate tunnel run --token-file ${CREDENTIALS_DIRECTORY}/token
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

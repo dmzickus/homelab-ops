@@ -1,0 +1,35 @@
+#!/usr/bin/python3
+"""Check the inside of each machine and report it to Uptime Kuma push monitors."""
+import json
+import subprocess
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+KUMA = "http://127.0.0.1:3001"
+TOKENS = json.load(open("/etc/control/kuma-push.json"))
+MACHINES = {"control": None, **json.load(open("/etc/control/machines.json"))}
+CHECK = r'''p=""
+f=$(systemctl --failed --no-legend --plain | awk '$1 !~ /^session-/{print $1}' | xargs); [ -n "$f" ] && p="$p failed: $f;"
+d=$(df -P -x tmpfs -x devtmpfs -x overlay -x efivarfs -x composefs 2>/dev/null | awk 'NR>1 && $5+0>=88{print $6 " " $5}' | xargs); [ -n "$d" ] && p="$p disk: $d;"
+if command -v docker >/dev/null; then c=$(docker ps -a --format '{{.Names}} {{.Status}}' | awk '!/ Up / || /unhealthy/{print $1}' | xargs) || c="docker not answering"; [ -n "$c" ] && p="$p containers: $c;"; fi
+echo "${p:-OK}"'''
+
+
+def check(name):
+    dest = MACHINES[name]
+    argv = ["bash", "-c", CHECK] if dest is None else [
+        "ssh", "-n", "-i", "/root/.ssh/control_ed25519", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", dest, CHECK]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        msg = r.stdout.strip() if r.returncode == 0 else "can't log in"
+    except subprocess.TimeoutExpired:
+        msg = "check timed out"
+    query = urllib.parse.urlencode({"status": "up" if msg == "OK" else "down", "msg": msg[:200]})
+    urllib.request.urlopen(f"{KUMA}/api/push/{TOKENS[name]}?{query}", timeout=10).read()
+    print(name, msg)
+
+
+with ThreadPoolExecutor() as pool:
+    list(pool.map(check, TOKENS))

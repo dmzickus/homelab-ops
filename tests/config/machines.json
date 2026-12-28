@@ -1,0 +1,5 @@
+{
+  "media-pc": "root@100.64.0.10",
+  "game-box": "root@100.64.0.11",
+  "exit-node": "ssh://root@100.64.0.12:2222"
+}

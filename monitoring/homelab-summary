@@ -1,0 +1,38 @@
+#!/usr/bin/python3
+"""Read-only one-shot summary of every machine, so the daily report needs one call, not twenty."""
+import json
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+
+MACHINES = {"control": None, **json.load(open("/etc/control/machines.json"))}
+CHECK = r'''
+echo "up: $(uptime -p); load$(uptime | sed 's/.*load average//')"
+free -m | awk 'NR==2{print "memory available MB: " $7 " of " $2}'
+df -P -x tmpfs -x devtmpfs -x overlay -x efivarfs -x composefs 2>/dev/null | awk 'NR>1 && !s[$1]++{print "disk " $6 ": " $5}'
+t=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -n | tail -1); [ -n "$t" ] && echo "hottest C: $((t/1000))"
+f=$(systemctl --failed --no-legend --plain | awk '{print $1}' | tr '\n' ' '); echo "failed units: ${f:-none}"
+command -v docker >/dev/null && docker ps -a --format '{{.Names}} {{.Status}}' | awk '{t++} !/ Up / || /unhealthy/ {b=b " [" $0 "]"} END{print "containers: " t+0 ", not healthy:" (b?b:" none")}'
+command -v apt >/dev/null && echo "updates waiting: $(apt list --upgradable 2>/dev/null | grep -c /)"
+[ -e /var/run/reboot-required ] && echo "reboot needed"
+ps -eo etimes=,pcpu=,comm= --sort=-pcpu | awk '$2>60 && $1>86400{print "busy over a day: " $3 " " $2 "% CPU"}' | head -3
+true'''
+
+
+def ssh(dest, command):
+    return ["ssh", "-n", "-i", "/root/.ssh/control_ed25519", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", dest, command]
+
+
+def summary(item):
+    name, dest = item
+    try:
+        r = subprocess.run(ssh(dest, CHECK) if dest else ["bash", "-c", CHECK],
+                           capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
+        ok = r.returncode == 0
+        return f"== {name}\n" + (r.stdout.strip() if ok else "UNREACHABLE: " + (r.stderr.strip()[-200:] or str(r.returncode)))
+    except subprocess.TimeoutExpired:
+        return f"== {name}\nUNREACHABLE: timed out"
+
+
+with ThreadPoolExecutor() as pool:
+    print("\n".join(pool.map(summary, MACHINES.items())))

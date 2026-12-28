@@ -1,0 +1,7 @@
+{
+  "host": "ops.example.com",
+  "access_team": "https://your-team.cloudflareaccess.com",
+  "access_aud": "your Access app's audience tag",
+  "allowed_email": "you@example.com",
+  "ssh_key": "/root/.ssh/control_ed25519"
+}
