@@ -25,8 +25,9 @@ Uptime Kuma ─► phone alerts          healthchecks.io ─► phone alert if t
 | `monitoring/homelab-summary` | Read-only status of every machine in one call, so the daily check stays cheap. |
 | `monitoring/kuma-push` | Looks inside each machine (failed services, full disks, unhealthy containers) and reports to Uptime Kuma. |
 | `monitoring/outside-ping` | Heartbeat to an outside service, for when the control machine itself dies. |
+| [`self-heal/`](self-heal/) | A script on every machine that restarts what stopped, without AI or internet, plus a Home Assistant automation that power-cycles a frozen server. |
 | `systemd/`, `config/` | Units and example config. |
-| `tests/` | Login, routing and guard tests. |
+| `tests/` | Login, routing, guard and self-heal tests. |
 | `v1/` | The first version: no shell, only typed actions run by a separate root process. |
 
 ## Safety model

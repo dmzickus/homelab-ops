@@ -1,0 +1,12 @@
+{
+ "reboot": true,
+ "docker": true,
+ "units": ["ssh", "tailscaled", "cloudflared"],
+ "http": [["http://127.0.0.1:8765/", "control"], ["http://127.0.0.1:20241/ready", "cloudflared"]],
+ "internet": ["cloudflared", "vpn"],
+ "mounts": {"/srv/media": "srv-media.mount"},
+ "locks": ["/run/lock/backup.lock"],
+ "home_assistant": {"host": "HOME_ASSISTANT_ADDRESS", "url": "http://HOME_ASSISTANT_ADDRESS:8123/manifest.json",
+  "restart": ["ssh", "-n", "-i", "/root/.ssh/other_key", "-o", "BatchMode=yes", "ssh://root@HOME_ASSISTANT_ADDRESS:2222", "ha core restart"]},
+ "peers": {"media-server": "root@MEDIA_SERVER_ADDRESS"}
+}

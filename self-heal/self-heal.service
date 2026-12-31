@@ -1,0 +1,6 @@
+[Unit]
+Description=Local first aid: restart what stopped (see /usr/local/sbin/self-heal)
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/self-heal
+TimeoutStartSec=12min

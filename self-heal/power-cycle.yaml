@@ -1,0 +1,59 @@
+# Home Assistant automation: cut and restore a frozen server's smart plug.
+# Needs a Ping sensor for the server and one for the router, and a date-and-time helper.
+# Use a plug that is rated for the machine and set its power-on behavior to "On".
+# The server's BIOS must be set to power on after a power loss. Test it while you are home.
+alias: Power-cycle a frozen server
+mode: single
+max_exceeded: silent
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.server_reachable
+    to: "off"
+    for: { minutes: 20 }
+    id: down
+  - trigger: homeassistant   # a restart loses the countdown, so look again later
+    event: start
+    id: ha_start
+actions:
+  - if:
+      - condition: trigger
+        id: ha_start
+    then:
+      - delay: { minutes: 2 }   # let Zigbee start
+      - if:   # Home Assistant went down in the middle of a power cycle: finish it
+          - condition: state
+            entity_id: switch.server_plug
+            state: "off"
+          - condition: template
+            value_template: "{{ now().timestamp() - (state_attr('input_datetime.server_last_power_cycle', 'timestamp') | float(0)) < 3600 }}"
+        then:
+          - action: switch.turn_on
+            target: { entity_id: switch.server_plug }
+      - delay: { minutes: 25 }
+  - condition: state
+    entity_id: binary_sensor.server_reachable
+    state: "off"
+    for: { minutes: 20 }
+  - condition: state   # router down too means a network problem, not a frozen server
+    entity_id: binary_sensor.router_reachable
+    state: "on"
+  - condition: state   # off means someone switched it off on purpose
+    entity_id: switch.server_plug
+    state: "on"
+  - condition: template   # at most once per 24 h, also across restarts
+    value_template: "{{ now().timestamp() - (state_attr('input_datetime.server_last_power_cycle', 'timestamp') | float(0)) > 86400 }}"
+  - action: input_datetime.set_datetime
+    target: { entity_id: input_datetime.server_last_power_cycle }
+    data: { datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}" }
+  - action: switch.turn_off
+    target: { entity_id: switch.server_plug }
+  - delay: { seconds: 20 }
+  - repeat:   # keep trying, so one missed Zigbee message can't leave the server off
+      sequence:
+        - action: switch.turn_on
+          target: { entity_id: switch.server_plug }
+          continue_on_error: true
+        - delay: { seconds: 15 }
+      until:
+        - condition: template
+          value_template: "{{ is_state('switch.server_plug', 'on') or repeat.index >= 40 }}"

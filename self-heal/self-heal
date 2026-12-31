@@ -1,0 +1,316 @@
+#!/usr/bin/python3
+"""Local first aid: every 5 min, restart what stopped, within strict daily limits. Needs no internet and no Claude.
+
+self-heal            one round (run by self-heal.timer)
+self-heal --dry-run  show what is wrong now, change nothing
+self-heal --report   actions of the last 24 h, and of an internet outage that just ended
+self-heal --pause    leave this machine alone for 24 h (before stopping something on purpose)
+self-heal --resume   end the pause now
+Settings: /etc/self-heal.json
+Never upgrades, deletes data, or touches firewall, keys or tunnel settings.
+"""
+import fcntl, json, os, re, subprocess, sys, time, urllib.error, urllib.request
+from datetime import datetime
+
+CONF, DIR, PAUSE = "/etc/self-heal.json", "/var/lib/self-heal", "/etc/self-heal.pause"
+STATE, LOG = f"{DIR}/state.json", f"{DIR}/actions.log"
+DAY = 86400
+
+
+def sh(*args, timeout=60):
+    """(exit code, output). Never raises: a hang or a missing program counts as a failure."""
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout.strip() or r.stderr.strip()
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return 99, type(e).__name__
+
+
+def http_ok(url, wait=10):
+    """Any answer below 500 means the program is alive."""
+    try:
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=wait).close()
+        return True
+    except urllib.error.HTTPError as e:
+        return e.code < 500
+    except Exception:
+        return False
+
+
+def ping(host):
+    return sh("ping", "-c3", "-W2", host, timeout=20)[0] == 0
+
+
+def stamp(text):  # docker time -> seconds
+    return datetime.fromisoformat(re.sub(r"(\.\d{1,6})\d*Z$", r"\1", text).rstrip("Z") + "+00:00").timestamp()
+
+
+class Heal:
+    def __init__(self, conf, state, dry=False):
+        self.c, self.s, self.dry, self.now = conf, state, dry, time.time()
+        for k in ("bad", "acts"):
+            state.setdefault(k, {})
+        self.seen = set()
+
+    # --- bookkeeping
+    def say(self, text):
+        print(text, flush=True)
+        if not self.dry:
+            with open(LOG, "a") as f:
+                f.write(f"{datetime.now():%F %T} {text}\n")
+
+    def bad(self, key, is_bad):
+        """How many rounds in a row this has been wrong (0 = fine)."""
+        self.seen.add(key)
+        n = self.s["bad"].get(key, 0) + 1 if is_bad else 0
+        if self.dry:
+            if is_bad:
+                print(f"wrong now: {key}")
+            return 0
+        if n:
+            self.s["bad"][key] = n
+        else:
+            if self.s["bad"].pop(key, 0) and self.recent(key):
+                self.say(f"OK again: {key}")
+        return n
+
+    def recent(self, key):
+        return [t for t in self.s["acts"].get(key, []) if self.now - t < DAY]
+
+    def act(self, key, limit, what, *cmd, timeout=120):
+        """Do it, unless it was already done `limit` times in 24 h. False = out of tries."""
+        done = self.recent(key)
+        if len(done) >= limit:
+            if self.s.get("gaveup", {}).get(key, 0) < self.now - DAY:
+                self.s.setdefault("gaveup", {})[key] = self.now
+                self.say(f"GAVE UP for now: {key} ({limit} tries in 24 h). Details: {self.diagnose(key)}")
+            return False
+        self.s["acts"][key] = done + [self.now]
+        save(self.s)
+        rc, out = sh(*cmd, timeout=timeout)
+        self.say(f"{what}: {'done' if rc == 0 else 'FAILED ' + out[-150:]}")
+        return True
+
+    def diagnose(self, why):
+        """Keep the evidence, so Claude or I can read later what happened. Newest 5 kept."""
+        name = f"{DIR}/diag-{int(self.now)}.txt"
+        with open(name, "w") as f:
+            f.write(f"{datetime.now():%F %T} {why}\n")
+            for cmd in (["uptime"], ["free", "-m"], ["df", "-h"], ["ip", "-br", "addr"], ["ip", "route"],
+                        ["systemctl", "--failed", "--no-pager"], ["docker", "ps", "-a"], ["tailscale", "status"],
+                        ["journalctl", "-p", "warning", "-n", "200", "--no-pager"], ["dmesg", "--level=err,warn"]):
+                f.write(f"\n$ {' '.join(cmd)}\n{sh(*cmd, timeout=20)[1][-20000:]}\n")
+        os.chmod(name, 0o600)
+        for old in sorted(x for x in os.listdir(DIR) if x.startswith("diag-"))[:-5]:
+            os.unlink(f"{DIR}/{old}")
+        return name
+
+    def reboot(self, why):
+        if not self.c.get("reboot"):
+            return
+        up = float(open("/proc/uptime").read().split()[0])
+        if self.recent("reboot") or up < 1800:
+            return
+        self.say(f"about to restart this machine: {why}. Details: {self.diagnose(why)}")
+        self.act("reboot", 1, f"restarting this machine ({why})", "systemctl", "reboot")
+
+    # --- checks
+    def network(self):
+        """True if the internet works."""
+        rc, out = sh("ip", "-4", "route", "show", "default")
+        m = re.search(r"via (\S+)", out)
+        if m:
+            self.s["gateway"] = m[1]
+        gw = self.s.get("gateway")
+        gone = bool(gw) and not (ping(gw) or ping("1.1.1.1"))
+        n = self.bad("network (router not answering)", gone)
+        if not gone:
+            self.s.pop("net_reboot", None)
+        elif n >= 3 and not self.s.get("net_reboot"):
+            # Once per outage: if one restart did not help, the fault is not on this machine.
+            if self.c.get("reboot") and not self.recent("reboot"):
+                self.s["net_reboot"] = self.now
+                save(self.s)
+                self.reboot("router unreachable for 10+ min")
+        online = not gone and (ping("1.1.1.1") or ping("8.8.8.8"))
+        if not self.dry:
+            out = self.s.get("offline_since")
+            if not online and not out:
+                self.s["offline_since"] = self.now
+            elif online and out:
+                del self.s["offline_since"]
+                if self.now - out > 600:
+                    self.say(f"internet is back after {(self.now - out) / 3600:.1f} h, out since {datetime.fromtimestamp(out):%F %T}")
+        return online
+
+    def tailscale(self):
+        rc, out = sh("tailscale", "status", "--json", timeout=20)
+        try:
+            d = json.loads(out)
+            if d["BackendState"] == "NeedsLogin":
+                return  # a restart can't fix that
+            ok = d["BackendState"] == "Running" and d["Self"]["Online"]
+        except (ValueError, KeyError, TypeError):
+            ok = False
+        if self.bad("tailscale", not ok) >= 3 and not self.act("tailscale", 3, "restarted tailscale", "systemctl", "restart", "tailscaled"):
+            self.reboot("tailscale stays down")
+
+    def units(self, online):
+        for u in self.c.get("units", []):
+            st = sh("systemctl", "is-active", u)[1]
+            if self.bad(u, st not in ("active", "activating", "reloading")) >= 2:
+                sh("systemctl", "reset-failed", u)
+                self.act(u, 3, f"restarted {u}", "systemctl", "restart", u)
+        for url, u in self.c.get("http", []):
+            if u in self.c.get("internet", []) and not online:
+                continue  # its silence is the internet's fault, a restart would not help
+            if self.bad(f"{u} not answering", not http_ok(url, 110)) >= 3:  # the connector is silent while it runs a command (up to 100 s)
+                self.act(f"{u} not answering", 3, f"restarted {u} (hung)", "systemctl", "restart", u)
+
+    def mounts(self):
+        ok = True
+        for path, unit in self.c.get("mounts", {}).items():
+            gone = not os.path.ismount(path)
+            ok = ok and not gone
+            if self.bad(f"drive {path}", gone) >= 2:
+                self.act(f"drive {path}", 3, f"mounted {path}", "systemctl", "start", unit)
+        return ok
+
+    def containers(self, drives_ok, online):
+        rc, out = sh("docker", "ps", "-aq", timeout=30)
+        if self.bad("docker", rc != 0) >= 2:
+            if not self.act("docker", 2, "restarted docker", "systemctl", "restart", "docker", timeout=240):
+                self.reboot("docker stays down")
+            return
+        if rc or not out:
+            return
+        rc, out = sh("docker", "inspect", *out.split())
+        if rc:
+            return  # one was being recreated: look again next round
+        cs = [c for c in json.loads(out) if c["HostConfig"]["RestartPolicy"]["Name"] not in ("", "no")]
+        byid = {c["Id"]: c for c in cs}
+        parent = lambda c: byid.get(c["HostConfig"]["NetworkMode"].removeprefix("container:"))
+        restarted = set()
+        for c in sorted(cs, key=lambda c: parent(c) is not None):  # containers that lend their network go first
+            name, st, p = c["Name"].strip("/"), c["State"], parent(c)
+            down = st["Status"] in ("exited", "created", "dead")
+            sick = (st.get("Health") or {}).get("Status") == "unhealthy" and (online or name not in self.c.get("internet", []))
+            nd, ns = self.bad(f"{name} stopped", down), self.bad(f"{name} unhealthy", sick)
+            stale = bool(p) and p["State"]["Status"] == "running" and not down and stamp(st["StartedAt"]) < stamp(p["State"]["StartedAt"])
+            nv = self.bad(f"{name} lost its network", stale)
+            if p and p["Id"] in restarted:
+                self.act(f"{name} lost its network", 4, f"restarted {name} (shares {p['Name'].strip('/')}'s network)", "docker", "restart", name)
+            elif nd >= 2 and drives_ok:
+                if self.act(f"{name} stopped", 3, f"started {name}", "docker", "start", name):
+                    restarted.add(c["Id"])
+            elif ns >= 3:
+                if self.act(f"{name} unhealthy", 3, f"restarted {name} (unhealthy)", "docker", "restart", name):
+                    restarted.add(c["Id"])
+            elif nv >= 2:
+                self.act(f"{name} lost its network", 4, f"restarted {name} (lost its network)", "docker", "restart", name)
+
+    def disk(self):
+        v = os.statvfs("/var")
+        used = 100 - 100 * v.f_bavail / max(1, v.f_blocks - v.f_bfree + v.f_bavail)
+        if self.bad("system disk 90% full", used >= 90) >= 2:
+            # Logs over 200 MB, package cache and unused image layers only. Never files.
+            self.act("system disk 90% full", 1, "cleared caches", "sh", "-c",
+                     "journalctl --vacuum-size=200M; ! command -v apt-get || apt-get clean; "
+                     "! command -v docker || { docker image prune -f; docker builder prune -f; }", timeout=200)
+
+    def home_assistant(self):
+        h = self.c.get("home_assistant")
+        if h and self.bad("Home Assistant", ping(h["host"]) and not http_ok(h["url"])) >= 6:  # its box answers, HA doesn't
+            self.act("Home Assistant", 1, "restarted Home Assistant", *h["restart"], timeout=200)
+
+    def peers(self):
+        """Neighbours that answer but whose own self-heal is off: switch it back on."""
+        for name, dest in self.c.get("peers", {}).items():
+            ssh = ["ssh", "-n", "-i", "/root/.ssh/control_ed25519", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+                   "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR", dest]
+            rc, out = sh(*ssh, "systemctl is-active self-heal.timer", timeout=25)
+            if self.bad(f"self-heal on {name}", out.split("\n")[0] in ("inactive", "failed")) >= 2:
+                self.act(f"self-heal on {name}", 3, f"switched self-heal back on at {name}", *ssh, "systemctl start self-heal.timer")
+
+    def round(self):
+        online = self.network()
+        self.units(online)
+        if online:
+            self.tailscale()
+        self.home_assistant()
+        drives_ok = self.mounts()
+        if self.c.get("docker"):
+            self.containers(drives_ok, online)
+        self.disk()
+        self.peers()
+        if not self.dry:
+            for k in list(self.s["bad"]):
+                if k not in self.seen and not k.startswith("tailscale") and "not answering" not in k:
+                    del self.s["bad"][k]
+
+
+def save(state):
+    with open(STATE + ".new", "w") as f:
+        json.dump(state, f)
+    os.replace(STATE + ".new", STATE)
+
+
+def busy(locks):
+    """A backup, restore or upgrade is running: containers may be down on purpose."""
+    for path in locks:
+        try:
+            with open(path) as f:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return path
+        except OSError:
+            pass
+    return sh("pgrep", "-x", "dpkg|apt-get|rpm-ostree|restic")[0] == 0 and "upgrade or backup"
+
+
+def main():
+    if "--report" in sys.argv:
+        lines = open(LOG).read().splitlines() if os.path.exists(LOG) else []
+        when = lambda text: datetime.fromisoformat(text).timestamp()
+        new = [l for l in lines if time.time() - when(l[:19]) < DAY]
+        for l in new:  # an outage just ended: also show what happened while nobody could ask
+            if "internet is back" in l:
+                new = [x for x in lines if when(x[:19]) >= when(l[-19:])]
+                break
+        print("\n".join(new[-25:]) or "nothing needed fixing")
+        return
+    if "--pause" in sys.argv:
+        open(PAUSE, "w").close()
+        return print("paused for 24 hours. End it early with: self-heal --resume")
+    if "--resume" in sys.argv:
+        if os.path.exists(PAUSE):
+            os.unlink(PAUSE)
+        return print("running again")
+    dry = "--dry-run" in sys.argv
+    if not dry and os.path.exists(PAUSE) and time.time() - os.path.getmtime(PAUSE) < DAY:
+        return print("paused")
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    conf = json.load(open(CONF))
+    why = busy(conf.get("locks", []))
+    if why and not dry:
+        return print("skipped this round:", why)
+    try:
+        state = json.load(open(STATE))
+    except (OSError, ValueError):
+        state = {}
+    boot = open("/proc/sys/kernel/random/boot_id").read().strip()
+    if state.get("boot") != boot:
+        state.update(boot=boot, bad={})
+    h = Heal(conf, state, dry)
+    h.round()
+    if dry:
+        return print("check finished, nothing changed")
+    save(state)
+    if os.path.exists(LOG) and os.path.getsize(LOG) > 200_000:
+        keep = open(LOG).read().splitlines()[-500:]
+        with open(LOG, "w") as f:
+            f.write("\n".join(keep) + "\n")
+
+
+if __name__ == "__main__":
+    main()
